@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "scott.huelight",
+  "name": "Hue lights",
+  "version": "1.0.0",
+  "author": "scott",
+  "description": "HSL colour picker for a Philips Hue room",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Hue lights",
+    "description": "HSL colour picker for a Philips Hue room",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
