@@ -20,13 +20,8 @@
   "setup.pair": "Pair",
   "setup.cancel": "Cancel",
   "setup.discovering": "Looking for a bridge…",
-  "setup.connecting": "Contacting %1…",
-  "setup.button": "Press the round link button on top of the bridge at %1.",
-  "setup.paired": "Paired.",
-  "setup.noPair": "Pairing did not finish. Try again.",
-  "setup.failed": "Could not run the OpenHue CLI.",
-  "setup.timeout": "The button was not pressed in time. Try again.",
-  "setup.hint": "The key is saved to the OpenHue CLI's configuration, which the huelight daemon reads.",
+  "setup.button": "Press the round link button on top of the bridge at %1. Waiting… %2 s",
+  "setup.hint": "The huelight daemon saves the key to the OpenHue configuration and opens the bridge with it.",
   "connecting": "Connecting to the huelight daemon…",
   "daemon.down": "huelight daemon not running"
 }
