@@ -29,12 +29,12 @@ shell:
 ## First run
 
 While the daemon has no bridge key, the panel shows a setup view in place of
-the picker: Pair finds the bridge on the network (or takes an address typed
-into the field) and runs `openhue setup`, which waits for the link button
-and writes the key to the OpenHue CLI's configuration, which the daemon
-reads; the panel then tells the daemon to reconnect. `omarchy-shell
-scott.huelight setup` shows the view again to re-pair; `pair <address>` (or
-`pair ""` for discovery) and `cancelPair` drive it.
+the picker. Pair sends the daemon a `pair` command, with the address typed
+into the field if any; the daemon finds the bridge, waits for the link
+button, saves the key and opens the bridge, and the view shows each phase
+as the daemon reports it. `omarchy-shell scott.huelight setup` shows the
+view again to re-pair; `pair <address>` (or `pair ""` for discovery) and
+`cancelPair` drive it. No OpenHue CLI is involved.
 
 ## Versions
 

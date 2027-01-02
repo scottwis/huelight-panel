@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+# One release at a time, so run numbers map to tags in order.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # Secrets cannot be tested in `if:`; a job-level env var can be. Empty
+      # when the secret is absent, and the dispatch step is skipped.
+      PACKAGES_DISPATCH_TOKEN: ${{ secrets.PACKAGES_DISPATCH_TOKEN }}
+    # makepkg lives in this image.
+    container: archlinux:base-devel
+    steps:
+      - name: Install toolchain
+        run: pacman -Syu --noconfirm --needed git python github-cli
+      - uses: actions/checkout@v4
+      - name: Prepare an unprivileged builder
+        # makepkg refuses to run as root, and the container's user is root.
+        run: |
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "VERSION=$(make -s version)" >> "$GITHUB_ENV"
+      - name: Test
+        run: make test
+      - name: Package
+        run: |
+          runuser -u builder -- env HOME=/home/builder \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            make package
+          ls -l dist/*.pkg.tar.*
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # gh creates the tag at --target when it does not exist yet.
+        run: |
+          gh release create "v$VERSION" dist/*.pkg.tar.* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "huelight-panel $VERSION" --generate-notes
+      - name: Notify the package repository
+        # Asks scottwis/packages to rebuild its pacman repo from this release.
+        if: env.PACKAGES_DISPATCH_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ env.PACKAGES_DISPATCH_TOKEN }}
+        run: |
+          gh api -X POST repos/scottwis/packages/dispatches \
+            -f event_type=publish \
+            -f "client_payload[repository]=$GITHUB_REPOSITORY" \
+            -f "client_payload[tag]=v$VERSION"

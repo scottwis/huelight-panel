@@ -9,250 +9,163 @@ import "Model.js" as Model
 // A Photoshop-style HSL picker for one Philips Hue room. The bar shows a light
 // bulb; the panel it opens has a saturation/lightness field with a hue strip
 // beside it, H, S and L sliders, a brightness slider and On/Off buttons, and
-// rows of preset swatches with a trash can. Every change goes to the room
-// through the OpenHue CLI, debounced so a drag sends a few requests, not
-// hundreds.
+// rows of preset swatches with a trash can.
+//
+// The room itself is owned by the huelight daemon (github.com/scottwis/
+// huelight, `huelight serve`): its lights, presets, keys, undo history and
+// state file. This panel is a view of it, as the terminal picker is. It
+// sends commands over the daemon's socket and draws the state the daemon
+// publishes; nothing here decides what the lights do.
 //
 // Keyboard: j/k (or arrows) walk the sliders, the power buttons and the
 // preset slots; h/l nudge a slider, move between On and Off, or step along
 // the slots. Space or Enter picks a filled slot, saves the swatch into an
 // empty one, or presses a power button. Delete clears a slot. Shift with an
 // arrow swaps the slot under the cursor with its neighbour. Super+Z and
-// Super+Y undo and redo: every gesture (a slider drag, a picked preset, a
-// power press, a slot edit) is one step, recording colour, brightness, power
-// and the presets together, and both stacks are kept on disk. Dot then a
-// character gives the preset under the cursor (or the selected one) that
-// character as its key, shown inside the slot; dot dot clears it; pressing
-// the key toggles the preset on and back to the colour it replaced.
+// Super+Y undo and redo. Dot then a character gives the preset under the
+// cursor (or the selected one) that character as its key, shown inside the
+// slot; dot dot clears it; pressing the key applies the preset.
 Panel {
   id: root
   moduleName: "scott.huelight"
   ipcTarget: "scott.huelight"
   // The panel answers its own IPC so it can add methods to open/close:
   //   omarchy-shell scott.huelight setHsl 275 100 25
-  //   omarchy-shell scott.huelight setHex "#4b0082"
   //   omarchy-shell scott.huelight brightness 40
   //   omarchy-shell scott.huelight power off
   //   omarchy-shell scott.huelight state
+  // A call that changes something answers with the command it sent to
+  // the daemon; the change itself shows in `state` once the daemon has
+  // answered.
   manageIpc: false
 
-  // The room being controlled: the last one picked (kept in the state file
-  // with the presets), else the plugin's "room" setting.
-  property string room: String(setting("room", "Basement"))
-  property var rooms: []
+  function sent() { return JSON.stringify(lastCmd) }
 
-  // Each room has its own presets and keys; the ones for rooms not shown
-  // wait in presetsByRoom (name -> { presets, defaultKey }).
-  property var presetsByRoom: ({})
+  // ---- The daemon ----
+  // Connected while the panel is open, and for a moment after a command
+  // arrives while it is closed (an IPC call), so the daemon reads the
+  // bridge only while someone is looking. systemd starts the daemon on the
+  // first connection; a failed connection is tried again once a second.
+  readonly property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/huelight.sock"
+  readonly property bool wantLink: opened || hold.running
+  property bool linked: false     // a state has arrived on this connection
+  property bool linkDown: false   // the last connection attempt failed
+  property var pending: []        // lines to send once the connection is up
+  property var lastCmd: null      // the last command sent, for the state() IPC
 
-  // Changing rooms is one undo step.
-  function setRoom(name) {
-    name = String(name || "")
-    if (!name || name === room) return
-    edit(function() { switchRoom(name) })
-    reading = true
-    refresh(true)
-  }
-
-  // Shows another room's presets without saving or recording anything.
-  function switchRoom(name) {
-    var kept = presetsByRoom
-    kept[room] = { presets: presets, defaultKey: defaultKey }
-    presetsByRoom = kept
-    enterRoom()   // sends the old room's pending edits first
-    room = name
-    var d = presetsByRoom[name] || {}
-    presets = normalizePresets(Array.isArray(d.presets) ? d.presets : [])
-    defaultKey = allowedKey(d.defaultKey) ? d.defaultKey : ""
-    if (cursorSection === "preset") cursorIndex = Model.clamp(cursorIndex, 0, presets.length - 1)
-  }
-
-  // Edits of rooms left while a send was in flight, as {room, want}, sent
-  // in order as sends end.
-  property var parting: []
-
-  // Leaving a room: its unsent edits go to it, now or after the send in
-  // flight; what is shown stays until the new room is read, which the
-  // caller asks for. Called while `room` is still the room being left.
-  function enterRoom() {
-    if (unsent()) {
-      if (setProc.running) parting = parting.concat([{ room: room, want: want }])
-      else send()
-    }
-    observed = lay(want, observed)
-    want = {}
-    editGen++
-    // confirmedAt is kept: it guards the bridge's lag after the last send,
-    // which a bounce back into that room must still respect.
-    sendQueued = false
-    sendRetries = 0
-    selectedPreset = -1
-    fullRead = true
-    show()
-  }
-
-  function cleanRoomPresets(d) {
-    if (!d || typeof d !== "object") d = {}
-    return { presets: normalizePresets(Array.isArray(d.presets) ? d.presets.slice(0, 600) : []),
-             defaultKey: allowedKey(d.defaultKey) ? d.defaultKey : "" }
-  }
-
-  // The bridge's room names, read once each time the panel opens.
-  Process {
-    id: roomsProc
-    command: [root.openhue, "get", "room", "--json"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var raw = String(text || "")
-        // With no key the CLI prints "not configured yet" and exits 0: the
-        // panel then shows the bridge setup instead of the picker.
-        if (raw.indexOf("not configured") >= 0) { root.configured = false; return }
-        var list
-        try { list = JSON.parse(raw || "[]") } catch (e) { list = [] }
-        if (!Array.isArray(list)) list = [list]
-        if (list.length && !root.setupForced) root.configured = true
-        var names = []
-        for (var i = 0; i < list.length; i++) {
-          var n = list[i] && typeof list[i].Name === "string" ? list[i].Name.slice(0, 64) : ""
-          if (n && names.indexOf(n) < 0) names.push(n)
-        }
-        if (names.length) root.rooms = names
+  Socket {
+    id: link
+    path: root.socketPath
+    parser: SplitParser { onRead: function(line) { root.onLine(line) } }
+    onConnectedChanged: {
+      if (connected) {
+        root.linkDown = false
+        for (var i = 0; i < root.pending.length; i++) write(root.pending[i])
+        root.pending = []
+        flush()
+      } else {
+        root.linked = false
+        root.follow = null   // the move's answer will not come
+        if (root.wantLink) retry.restart()
       }
     }
+    onError: function(err) { root.linkDown = true; if (root.wantLink) retry.restart() }
   }
-  readonly property string home: Quickshell.env("HOME")
-  readonly property string openhue: home + "/.local/bin/openhue"
-  readonly property string stateDir: home + "/.local/state/scott.huelight"
-
-  // ---- First run: pairing with the bridge ----
-  // `openhue setup` finds the bridge (or takes --bridge), waits for the link
-  // button and writes the key to the CLI's configuration, which is what this
-  // panel, the knob scripts and the terminal picker all read.
-  property bool configured: true
-  property bool setupForced: false     // the setup was asked for while a key exists (re-pairing)
-  property string setupPhase: "idle"   // idle | discovering | connecting | button | paired | failed
-  property string setupNote: ""        // the failure, when setupPhase is "failed"
-  property string setupFound: ""       // the address discovery reported
-
-  function startSetup(address) {
-    if (setupProc.running) return
-    setupProc.ip = String(address || "").trim().slice(0, 64)
-    setupNote = ""
-    setupFound = ""
-    setupPhase = setupProc.ip ? "connecting" : "discovering"
-    setupProc.running = true
+  onWantLinkChanged: {
+    if (wantLink) { if (!link.connected) link.connected = true }
+    else { link.connected = false; pending = []; linked = false }
   }
+  Timer { id: retry; interval: 1000; onTriggered: if (root.wantLink && !link.connected) link.connected = true }
+  Timer { id: hold; interval: 10000 }
 
-  function cancelSetup() {
-    if (!setupProc.running) return
-    setupPhase = "idle"
-    setupProc.running = false
+  // send hands a command to the daemon, or keeps it for when the
+  // connection is up.
+  property int nextId: 0
+
+  // A command sent with an id is answered with a state carrying it as
+  // reply, which tells the answer from a state that was already on its way.
+  function send(cmd) {
+    lastCmd = cmd
+    var line = JSON.stringify(cmd) + "\n"
+    if (!opened) hold.restart()
+    if (link.connected) { link.write(line); link.flush() }
+    else { pending = pending.concat([line]); if (!link.connected) link.connected = true }
   }
 
-  function setupLine(line, fromStderr) {
-    line = String(line || "").trim().slice(0, 200)
-    if (!line) return
-    var found = line.match(/Found Hue Bridge with IP '([^']{1,64})'/)
-    if (found) { setupFound = found[1]; return }
-    if (line.indexOf("Please push the button") >= 0) { setupPhase = "button"; return }
-    if (line.indexOf("Successfully paired") >= 0) { setupPhase = "paired"; return }
-    if (fromStderr || line.indexOf("[KO]") === 0) setupNote = line.replace(/^\[KO\]\s*/, "")
+  function onLine(line) {
+    var st
+    try { st = JSON.parse(String(line)) } catch (e) { return }
+    if (!st || typeof st !== "object") return
+    if (st.error) { console.warn("huelight: " + st.error); return }
+    if (!Array.isArray(st.presets)) return
+    applyState(st)
   }
 
-  function setupExited(code) {
-    setupTimeout.stop()
-    if (setupPhase === "paired") {
-      configured = true
-      setupForced = false
-      setupPhase = "idle"
-      reading = true
-      refresh(true)
-      if (!roomsProc.running) roomsProc.running = true
-      return
-    }
-    if (setupPhase === "idle") return   // cancelled
-    setupPhase = "failed"
-    if (!setupNote) setupNote = code === 0 ? strings.t("setup.noPair") : strings.t("setup.failed")
-  }
-
-  Process {
-    id: setupProc
-    property string ip: ""
-    command: ip ? [root.openhue, "setup", "--bridge", ip] : [root.openhue, "setup"]
-    stdout: SplitParser { onRead: function(line) { root.setupLine(line, false) } }
-    stderr: SplitParser { onRead: function(line) { root.setupLine(line, true) } }
-    property bool exited: false
-    onRunningChanged: {
-      if (running) { exited = false; setupTimeout.restart() }
-      else if (!exited) { exited = true; root.setupExited(-1) }   // could not start openhue
-    }
-    onExited: function(code) { exited = true; root.setupExited(code) }
-  }
-
-  // The CLI waits for the button for ever; give up after the bridge's own
-  // window has long passed.
-  Timer {
-    id: setupTimeout
-    interval: 90000
-    onTriggered: {
-      if (!setupProc.running) return
-      root.setupNote = strings.t("setup.timeout")
-      root.setupPhase = "failed"
-      setupProc.running = false
-    }
-  }
-
+  // ---- The state the daemon publishes ----
+  property string room: ""
+  property var rooms: []
   property real hue: 30        // 0..360
   property real sat: 0.2       // 0..1
   property real light: 0.9     // 0..1
+  property bool white: false   // the shown colour is the default preset's temperature, not an xy colour
   property int brightnessLevel: 100
   property bool lightsOn: true
-  property bool white: false   // the shown colour is the default preset's temperature, not an xy colour
+  property var presets: [null, null, null, null, null, null]   // slot 0 is the default preset, kept apart
+  property string defaultKey: ""
+  property int selectedPreset: -1
+  property bool canUndo: false
+  property bool canRedo: false
   property bool reading: false
   property bool unreachable: false
+  property string status: ""
+  readonly property int presetColumns: 6
+  readonly property var defaultPreset: ({ h: 39, s: 1, l: 0.74, b: 100 })
 
-  // The five above are what the panel shows: observed, the room as the
-  // bridge last reported it, with want, the edits the bridge has not
-  // confirmed, laid over it. Reads write observed, edits write want, and
-  // only show() writes the shown values, so a read can never take an edit
-  // away and an edit never has to guard against a read.
-  property var observed: ({ hue: 30, sat: 0.2, light: 0.9, brightness: 100, on: true })
-  property var want: ({})   // colour: {h, s, l}, brightness, on; whichever are set
-  property int editGen: 0   // bumped by every edit
+  function applyState(st) {
+    linked = true
+    room = String(st.room || "")
+    rooms = Array.isArray(st.rooms) ? st.rooms.map(function(r) { return String(r).slice(0, 64) }) : []
+    hue = Number(st.hue) || 0
+    sat = Model.clamp(Number(st.sat) || 0, 0, 1)
+    light = Model.clamp(Number(st.light) || 0, 0, 1)
+    white = !!st.white
+    brightnessLevel = Math.round(Model.clamp(Number(st.brightness) || 1, 1, 100))
+    lightsOn = !!st.on
+    var list = st.presets.slice(0, 600).map(function(p, i) { return i === 0 || !p ? null : cleanPreset(p) })
+    presets = list
+    defaultKey = st.presets[0] && typeof st.presets[0].key === "string" ? st.presets[0].key : ""
+    selectedPreset = Number.isInteger(st.selected) ? st.selected : -1
+    canUndo = !!st.canUndo
+    canRedo = !!st.canRedo
+    reading = !!st.reading
+    var bridge = String(st.bridge || "ok")
+    unreachable = !!st.unreachable || (bridge !== "ok" && bridge !== "unpaired")
+    status = String(st.status || "")
+    if (!setupForced) configured = bridge !== "unpaired"
+    setupPhase = st.pairing ? String(st.pairing) : "idle"
+    setupNote = String(st.pairNote || "")
+    setupFound = String(st.pairBridge || "")
+    setupWait = Number(st.pairWait) || 0
+    if (setupPhase !== "idle") pairSeen = true
+    if (setupForced && pairSeen && setupPhase === "idle" && bridge === "ok") {
+      // The re-pair asked for is done (or was stopped): back to the picker.
+      setupForced = false
+      configured = true
+    }
+    if (follow && st.reply === followId) {
+      // The state answering a keyboard move: the cursor goes to where the
+      // preset landed.
+      var at = indexOfPreset(follow, followAt)
+      cursorIndex = at >= 0 ? at : Model.clamp(followAt, 0, presets.length - 1)
+      follow = null
+    }
+    if (cursorSection === "preset") cursorIndex = Model.clamp(cursorIndex, 0, presets.length - 1)
+  }
 
-  function show() {
-    // Colour and brightness waiting for the next On are moot once the lights
-    // are on without them: an Off that failed, or something else turning them on.
-    if (observed.on && want.on === undefined && (want.colour || want.brightness !== undefined)) want = {}
-    var w = want, o = observed
-    hue = w.colour ? w.colour.h : o.hue
-    sat = w.colour ? w.colour.s : o.sat
-    light = w.colour ? w.colour.l : o.light
-    white = w.colour ? !!w.colour.white : !!o.white
-    brightnessLevel = w.brightness !== undefined ? w.brightness : o.brightness
-    lightsOn = w.on !== undefined ? w.on : o.on
-  }
-  function edited() { editGen++; show(); scheduleSendAfter(120) }
-  function scheduleSendAfter(ms) { sendDebounce.interval = ms; sendDebounce.restart() }
-  function wantEmpty() { return !want.colour && want.brightness === undefined && want.on === undefined }
-  // Whether an edit has not been carried by a send yet; want alone does not
-  // say, since it stays until the bridge confirms.
-  function unsent() { return !wantEmpty() && editGen !== sentGen }
-  // w without the fields q has set.
-  function without(w, q) {
-    var out = Object.assign({}, w)
-    if (q.colour) delete out.colour
-    if (q.brightness !== undefined) delete out.brightness
-    if (q.on !== undefined) delete out.on
-    return out
-  }
-  // The set fields of w over l.
-  function lay(w, l) {
-    var out = { hue: l.hue, sat: l.sat, light: l.light, white: !!l.white, brightness: l.brightness, on: l.on }
-    if (w.colour) { out.hue = w.colour.h; out.sat = w.colour.s; out.light = w.colour.l; out.white = !!w.colour.white }
-    if (w.brightness !== undefined) out.brightness = w.brightness
-    if (w.on !== undefined) out.on = w.on
+  function cleanPreset(p) {
+    var out = { h: Model.clamp(Number(p.h) || 0, 0, 360), s: Model.clamp(Number(p.s) || 0, 0, 1), l: Model.clamp(Number(p.l) || 0, 0, 1) }
+    if (isFinite(p.b)) out.b = Math.round(Model.clamp(Number(p.b), 1, 100))
+    if (typeof p.key === "string" && p.key) out.key = p.key.slice(0, 1)
     return out
   }
 
@@ -261,6 +174,13 @@ Panel {
   readonly property string hex: Model.toHex(rgb)
   readonly property color pureHue: Qt.hsla(hue / 360, 1, 0.5, 1)
   readonly property color fg: bar ? bar.foreground : Commons.Color.popups.text
+  readonly property color bg: bar ? bar.background : Commons.Color.popups.background
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
 
   // A colour well that fills from the bottom up to its brightness; the part
   // above the fill keeps a faint tint of the colour so the hue still reads.
@@ -288,135 +208,119 @@ Panel {
       Behavior on height { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
     }
   }
-  readonly property color bg: bar ? bar.background : Commons.Color.popups.background
-  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  // ---- First run: pairing with the bridge ----
+  // The daemon pairs (huelight's pair command): it finds the bridge or
+  // takes an address, waits for the link button and writes the key it then
+  // opens the bridge with. This view shows the phase it reports and takes
+  // an address when none is found.
+  property bool configured: true
+  property bool setupForced: false     // the setup was asked for while a key exists (re-pairing)
+  property string setupPhase: "idle"   // idle | discovering | button | failed, as the daemon reports
+  property string setupNote: ""        // why it failed, when setupPhase is "failed"
+  property string setupFound: ""       // the bridge being paired, or found
+  property int setupWait: 0            // seconds left for the link button
+  property bool pairSeen: false        // the daemon has reported pairing under way since setup was asked for
+  readonly property bool pairingBusy: setupPhase === "discovering" || setupPhase === "button"
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
-
-  // ---- Colour, brightness and power ----
-  // fromPreset: true keeps the preset selection the caller just made; any
-  // other change re-derives it from the colour.
-  // An edit turns the lights on, and supersedes a queued Off.
-  function setHsl(h, s, l, fromPreset) {
-    want = Object.assign({}, want, { colour: { h: ((h % 360) + 360) % 360, s: Model.clamp(s, 0, 1), l: Model.clamp(l, 0, 1) }, on: true })
-    edited()
-    if (fromPreset !== true) selectedPreset = findPreset(hue, sat, light)
+  function startSetup(address) {
+    if (pairingBusy) return
+    var ip = String(address || "").trim().slice(0, 64)
+    send(ip ? { cmd: "pair", bridge: ip } : { cmd: "pair" })
   }
 
-  function setBrightness(v, fromPreset) {
-    want = Object.assign({}, want, { brightness: Math.round(Model.clamp(v, 1, 100)), on: true })
-    edited()
-    if (fromPreset !== true) selectedPreset = findPreset(hue, sat, light)
-  }
+  function cancelSetup() { send({ cmd: "pair", cancel: true }) }
 
-  // Colour and brightness edits stay in want while off: shown, and sent with the next On.
-  function setPower(on) {
-    want = Object.assign({}, want, { on: on })
-    edited()
-  }
+  // ---- Commands ----
+  // Every change is a command to the daemon; the state it publishes comes
+  // back through applyState. A drag is bracketed by begin and end so it is
+  // one undo step however long it pauses; edits outside a bracket close
+  // their step once they stop for a moment.
+  property bool held: false
 
+  function setHsl(h, s, l) { send({ cmd: "hsl", h: ((h % 360) + 360) % 360, s: Model.clamp(s, 0, 1), l: Model.clamp(l, 0, 1) }) }
+  function setBrightness(v) { send({ cmd: "brightness", brightness: Math.round(Model.clamp(v, 1, 100)) }) }
+  function setPower(on) { send({ cmd: "power", on: !!on }) }
+  // The daemon toggles against its state, not this panel's copy, which is
+  // stale while the panel is closed and lags between two quick toggles.
+  function togglePower() { send({ cmd: "power", toggle: true }) }
+
+  // A key or wheel step on the slider under the cursor: the panel maps it
+  // to a value from the one it shows and sets that.
   function nudge(dx, big) {
-    beginEdit()
-    nudgeSettle.restart()
-    if (cursorIndex === 0) setHsl(hue + dx * (big ? 10 : 1), sat, light)
-    else if (cursorIndex === 1) setHsl(hue, sat + dx * (big ? 0.1 : 0.01), light)
-    else if (cursorIndex === 2) setHsl(hue, sat, light + dx * (big ? 0.1 : 0.01))
-    else setBrightness(brightnessLevel + dx * (big ? 10 : 1))
+    var step = dx * (big ? 10 : 1)
+    switch (Model.clamp(cursorIndex, 0, 3)) {
+    case 0: setHsl(hue + step, sat, light); break
+    case 1: setHsl(hue, sat + step / 100, light); break
+    case 2: setHsl(hue, sat, light + step / 100); break
+    default: setBrightness(brightnessLevel + step)
+    }
+  }
+
+  function beginEdit() { if (held) return; held = true; send({ cmd: "begin" }) }
+  function endEdit() { if (!held) return; held = false; send({ cmd: "end" }) }
+  function edit(change) { change() }   // the daemon closes each command's step itself
+
+  // The daemon knows whether there is anything to undo; this panel's copy
+  // of that is stale while it is closed. An undo with nothing to undo is
+  // a no-op there.
+  function undo() { send({ cmd: "undo" }) }
+  function redo() { send({ cmd: "redo" }) }
+
+  function setRoom(name) {
+    name = String(name || "")
+    if (!name) return
+    send({ cmd: "room", room: name }) // the daemon drops a choice of the room already shown
   }
 
   // ---- Presets ----
-  // Slot 0 of the first row is Hue's default warm white and is neither saved
-  // nor clearable; the rest live in presets.json with the undo and redo
-  // stacks. There is always a free slot: a full grid grows a row, and an
-  // empty row after the first goes away.
-  readonly property int presetColumns: 6
-  // A preset is a colour plus a brightness (b, 1-100). Presets saved before
-  // brightness was part of them have no b and leave the brightness alone.
-  readonly property var defaultPreset: ({ h: 39, s: 1, l: 0.74, b: 100, ct: 366 })
-  property var presets: [null, null, null, null, null, null]
-  property string defaultKey: ""
-  property var undoStack: []
-  property var redoStack: []
-  readonly property int historyLimit: 50
-  property int selectedPreset: -1
-
-  FileView {
-    id: presetsFile
-    path: root.stateDir + "/presets.json"
-    blockLoading: true
-    atomicWrites: true
-    printErrors: false
-    // The terminal picker (huelight) shares this file; pick up what it writes.
-    // Our own writes also trip the watcher, sometimes late and with the text
-    // of the write before: those are skipped by time, and the rest are read
-    // after a short pause so the file is settled.
-    watchChanges: true
-    onFileChanged: externalReload.restart()
-  }
-
-  property double lastSavedAt: 0
-
-  Timer {
-    id: externalReload
-    interval: 300
-    repeat: false
-    onTriggered: {
-      // Too soon after our own save to tell whose write this is, or a read
-      // is under way: look again rather than drop a change the twin made.
-      if (Date.now() - root.lastSavedAt < 1500 || rereadProc.running) { externalReload.restart(); return }
-      rereadProc.running = true
-    }
-  }
-
-  // FileView's reload can hand back the text from before the change, so an
-  // outside edit is read fresh through cat.
-  Process {
-    id: rereadProc
-    command: ["cat", root.stateDir + "/presets.json"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.loadState(String(text || ""))
-    }
-  }
-
+  // Slot 0 is Hue's default warm white and is neither saved nor clearable.
   function presetAt(i) { return i === 0 ? defaultPreset : (presets[i] || null) }
-
   function presetColor(p) { return Qt.hsla(p.h / 360, p.s, p.l, 1) }
+  function keyFor(i) { return i === 0 ? defaultKey : ((presets[i] && presets[i].key) || "") }
 
-  // Matches against the current brightness too, when the preset has one.
-  function samePreset(p, h, s, l) {
-    if (!p) return false
-    if (p.b !== undefined && Math.abs(p.b - brightnessLevel) > 1) return false
-    var dh = Math.abs(p.h - h); dh = Math.min(dh, 360 - dh)
-    return (dh <= 1.5 || p.s < 0.02) && Math.abs(p.s - s) <= 0.015 && Math.abs(p.l - l) <= 0.015
+  // The daemon checks slots and keys against its presets; this panel's copy
+  // is stale while it is closed, so nothing is refused here.
+  function applyPreset(i) { send({ cmd: "preset", slot: i }) }
+  function storePreset(i) { send({ cmd: "store", slot: i }) }
+  function clearPreset(i) { send({ cmd: "clear", slot: i }) }
+
+  // Drag a slot onto another: the two swap, so a drop on a filled slot never
+  // loses a colour. The default slot can be copied from but not written to.
+  // With id, the command carries it and its answer brings it back as reply.
+  // Returns the preset this panel expects at `to`, for the cursor to
+  // follow; null when, by its copy of the presets, nothing will move.
+  function movePreset(from, to, id) {
+    var cmd = { cmd: "move", slot: from, to: to }
+    if (id) cmd.id = id
+    send(cmd)
+    if (to <= 0 || to >= presets.length || from === to || from < 0 || from >= presets.length) return null
+    return from === 0 ? { h: defaultPreset.h, s: defaultPreset.s, l: defaultPreset.l, b: defaultPreset.b } : (presets[from] || null)
   }
 
-  function findPreset(h, s, l) {
-    for (var i = 0; i < presets.length; i++) if (samePreset(presetAt(i), h, s, l)) return i
+  // A preset just moved by keyboard: when the state answering the move
+  // arrives the cursor goes to where it landed, which a collapsed row may
+  // have shifted. Until then another move would be computed from the old
+  // grid, so it waits.
+  property var follow: null
+  property int followAt: -1
+  property int followId: 0
+
+  // Where a preset put at slot `at` landed: commits drop empty rows, so it
+  // is at `at` or above it. -1 if gone. The key travels with a moved
+  // preset, so it tells it from another of the same colour.
+  function indexOfPreset(p, at) {
+    for (var i = Math.min(at, presets.length - 1); i >= 1; i--) {
+      var q = presets[i]
+      if (q && q.h === p.h && q.s === p.s && q.l === p.l && q.b === p.b && (q.key || "") === (p.key || "")) return i
+    }
     return -1
   }
 
-  function cleanPreset(p) {
-    if (!(p && isFinite(p.h) && isFinite(p.s) && isFinite(p.l))) return null
-    var out = { h: Model.clamp(Number(p.h), 0, 360), s: Model.clamp(Number(p.s), 0, 1), l: Model.clamp(Number(p.l), 0, 1) }
-    if (allowedKey(p.key)) out.key = String(p.key)
-    if (isFinite(p.b)) out.b = Math.round(Model.clamp(Number(p.b), 1, 100))
-    return out
-  }
-
-  // ---- Preset keys ----
-  // One printable character; space and the dot itself are the only exceptions.
-  // The key hook below sees keys before the panel's catcher, so letters the
-  // catcher would otherwise read as vim arrows (h j k l x) work as keys too.
   function allowedKey(t) {
     if (typeof t !== "string" || t.length !== 1) return false
     return !/\s/.test(t) && t !== "."
   }
-
-  function keyFor(i) { return i === 0 ? defaultKey : ((presets[i] && presets[i].key) || "") }
 
   function slotForKey(key) {
     if (!key) return -1
@@ -431,26 +335,8 @@ Panel {
   }
 
   // Assign `key` to slot i (an empty key clears it). A key lives on one slot
-  // only, so it leaves wherever it was before.
-  function assignKey(i, key) {
-    if (i < 0 || i >= presets.length || !presetAt(i)) return
-    if (key !== "" && !allowedKey(key)) return
-    var next = presets.slice()
-    var nextDefault = defaultKey
-    for (var j = 1; j < next.length; j++) {
-      if (!next[j]) continue
-      var p = { h: next[j].h, s: next[j].s, l: next[j].l }
-      if (next[j].b !== undefined) p.b = next[j].b
-      var k = next[j].key || ""
-      if (k === key) k = ""
-      if (j === i) k = key
-      if (k) p.key = k
-      next[j] = p
-    }
-    if (nextDefault === key) nextDefault = ""
-    if (i === 0) nextDefault = key
-    commitPresets(next, nextDefault)
-  }
+  // only; the daemon moves it.
+  function assignKey(i, key) { send({ cmd: "key", slot: i, key: key }) }
 
   // Waiting for the character after a dot, and which slot it will go to.
   property bool awaitingKey: false
@@ -471,229 +357,17 @@ Panel {
     else if (allowedKey(t)) assignKey(target, t)
   }
 
-  // A preset key applies its preset; pressing it again changes nothing.
-  function toggleByKey(key) {
+  // A preset key applies its preset: the daemon looks the key up (and
+  // ignores the preset already showing unless the lights are off). The
+  // cursor points at the slot this panel knows for it.
+  function pressKey(key) {
     var i = slotForKey(key)
-    if (i < 0) return false
-    pointAt("preset", i)
-    // The key of the preset already showing is a no-op, unless the lights
-    // are off: then it turns them on with that preset, as a click would.
-    if (selectedPreset !== i || !lightsOn) edit(function() { applyPreset(i) })
-    return true
+    if (i >= 0) pointAt("preset", i)
+    send({ cmd: "press", key: key })
   }
-
-  function normalizePresets(list) {
-    var cols = presetColumns
-    var out = []
-    // Keep the first row and every later row that still holds something.
-    for (var start = 0; start < Math.max(list.length, cols); start += cols) {
-      var row = []
-      var used = false
-      for (var i = start; i < start + cols; i++) {
-        var p = i === 0 ? null : cleanPreset(list[i])
-        row.push(p)
-        if (p) used = true
-      }
-      if (start === 0 || used) out = out.concat(row)
-    }
-    // Always leave somewhere to drop the next colour.
-    var free = false
-    for (var j = 1; j < out.length; j++) if (!out[j]) { free = true; break }
-    if (!free) for (var k = 0; k < cols; k++) out.push(null)
-    return out
-  }
-
-  // ---- History: snapshots of room, colour, brightness, power and presets ----
-  function snapshot() {
-    var snap = { room: room, presets: presets, defaultKey: defaultKey, h: hue, s: sat, l: light, brightness: brightnessLevel, on: lightsOn }
-    if (white) snap.white = true
-    return snap
-  }
-
-  function cleanSnapshot(entry) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null
-    var snap = { presets: normalizePresets(Array.isArray(entry.presets) ? entry.presets : []) }
-    if (isFinite(entry.h) && isFinite(entry.s) && isFinite(entry.l)) {
-      snap.h = Model.clamp(Number(entry.h), 0, 360); snap.s = Model.clamp(Number(entry.s), 0, 1); snap.l = Model.clamp(Number(entry.l), 0, 1)
-      if (entry.white) snap.white = true
-    }
-    if (isFinite(entry.brightness)) snap.brightness = Math.round(Model.clamp(Number(entry.brightness), 1, 100))
-    if (entry.on !== undefined) snap.on = !!entry.on
-    if (entry.defaultKey !== undefined) snap.defaultKey = allowedKey(entry.defaultKey) ? entry.defaultKey : ""
-    if (typeof entry.room === "string" && entry.room) snap.room = entry.room.slice(0, 64)
-    return snap
-  }
-
-  function cleanStack(stack) {
-    if (!Array.isArray(stack)) return []
-    return stack.slice(-historyLimit).map(cleanSnapshot).filter(function(e) { return !!e })
-  }
-
-  function loadState(text) {
-    if (text === undefined) text = String(presetsFile.text() || "")
-    var data = {}
-    try { data = JSON.parse(text || "{}") } catch (e) { data = {} }
-    if (!data || typeof data !== "object" || Array.isArray(data)) data = {}
-    var nextRoom = (typeof data.room === "string" && data.room) ? data.room.slice(0, 64) : room
-    var byRoom = (data.rooms && typeof data.rooms === "object" && !Array.isArray(data.rooms)) ? data.rooms : null
-    var kept = {}
-    var count = 0
-    if (byRoom) for (var k in byRoom) {
-      if (k === nextRoom || count++ >= 64) continue
-      kept[String(k).slice(0, 64)] = cleanRoomPresets(byRoom[k])
-    }
-    presetsByRoom = kept
-    var cur = cleanRoomPresets(byRoom && byRoom[nextRoom] ? byRoom[nextRoom] : {})
-    presets = cur.presets
-    defaultKey = cur.defaultKey
-    undoStack = cleanStack(data.undo)
-    redoStack = cleanStack(data.redo)
-    if (nextRoom !== room) {
-      enterRoom()   // sends the old room's pending edits first
-      room = nextRoom
-      if (opened) { reading = true; refresh(true) }
-    }
-    selectedPreset = findPreset(hue, sat, light)
-    if (cursorSection === "preset") cursorIndex = Model.clamp(cursorIndex, 0, presets.length - 1)
-  }
-
-  function saveState() {
-    lastSavedAt = Date.now()
-    var byRoom = {}
-    for (var k in presetsByRoom) byRoom[k] = presetsByRoom[k]
-    byRoom[room] = { presets: presets, defaultKey: defaultKey }
-    presetsFile.setText(JSON.stringify({ room: room, rooms: byRoom, undo: undoStack, redo: redoStack }) + "\n")
-  }
-
-  // A gesture brackets its changes with beginEdit/endEdit: the state from
-  // before it becomes one undo step, however many values it touched.
-  property var editBase: null
-
-  function beginEdit() { if (!editBase) editBase = snapshot() }
-
-  function endEdit() {
-    if (!editBase) return
-    var before = editBase
-    editBase = null
-    if (JSON.stringify(before) === JSON.stringify(snapshot())) return
-    undoStack = undoStack.concat([before]).slice(-historyLimit)
-    redoStack = []
-    saveState()
-  }
-
-  function edit(change) { endEdit(); beginEdit(); change(); endEdit() }   // a settling nudge is its own step
-
-  // Keyboard nudges arrive one keypress at a time; a pause closes the step.
-  Timer {
-    id: nudgeSettle
-    interval: 700
-    repeat: false
-    onTriggered: root.endEdit()
-  }
-
-  function applySnapshot(snap) {
-    if (typeof snap.room === "string" && snap.room && snap.room !== room) {
-      switchRoom(snap.room)
-      presets = normalizePresets(snap.presets || presets)
-      if (snap.defaultKey !== undefined) defaultKey = snap.defaultKey
-      reading = true
-      refresh(true)
-      return
-    }
-    presets = normalizePresets(snap.presets || presets)
-    if (snap.defaultKey !== undefined) defaultKey = snap.defaultKey
-    // An off step keeps its colour and brightness too: shown now, and sent
-    // when the lights next go on.
-    var on = snap.on === undefined ? lightsOn : snap.on
-    var w = { on: on }
-    if (snap.h !== undefined) w.colour = { h: snap.h, s: snap.s, l: snap.l, white: !!snap.white }
-    if (snap.brightness !== undefined) w.brightness = snap.brightness
-    want = w
-    edited()
-    selectedPreset = findPreset(hue, sat, light)
-    if (cursorSection === "preset") cursorIndex = Model.clamp(cursorIndex, 0, presets.length - 1)
-  }
-
-  function undo() {
-    if (undoStack.length === 0) return false
-    nudgeSettle.stop(); endEdit()
-    var snap = undoStack[undoStack.length - 1]
-    redoStack = redoStack.concat([snapshot()]).slice(-historyLimit)
-    undoStack = undoStack.slice(0, -1)
-    applySnapshot(snap)
-    saveState()
-    return true
-  }
-
-  function redo() {
-    if (redoStack.length === 0) return false
-    nudgeSettle.stop(); endEdit()
-    var snap = redoStack[redoStack.length - 1]
-    undoStack = undoStack.concat([snapshot()]).slice(-historyLimit)
-    redoStack = redoStack.slice(0, -1)
-    applySnapshot(snap)
-    saveState()
-    return true
-  }
-
-  // Every slot edit goes through here, so each one is a step on the stack.
-  function commitPresets(next, nextDefaultKey) {
-    edit(function() {
-      if (nextDefaultKey !== undefined) defaultKey = nextDefaultKey
-      presets = normalizePresets(next)
-      selectedPreset = findPreset(hue, sat, light)
-      if (cursorSection === "preset") cursorIndex = Model.clamp(cursorIndex, 0, presets.length - 1)
-    })
-    saveState()
-  }
-
-  function storePreset(i) {
-    if (i <= 0 || i >= presets.length) return
-    var next = presets.slice()
-    next[i] = { h: Math.round(hue * 10) / 10, s: Math.round(sat * 1000) / 1000, l: Math.round(light * 1000) / 1000,
-                b: brightnessLevel, key: (presets[i] && presets[i].key) || undefined }
-    commitPresets(next)
-    var at = indexOfPreset(next[i], i)
-    if (at >= 0) selectedPreset = at   // the slot just stored, not the first with this colour
-  }
-
-  function clearPreset(i) {
-    if (i <= 0 || i >= presets.length || !presets[i]) return
-    var next = presets.slice()
-    next[i] = null
-    commitPresets(next)
-  }
-
-  // Drag a slot onto another: the two swap, so a drop on a filled slot never
-  // loses a colour. The default slot can be copied from but not written to.
-  function movePreset(from, to) {
-    if (to <= 0 || to >= presets.length || from === to || from < 0 || from >= presets.length) return
-    var next = presets.slice()
-    if (from === 0) {
-      next[to] = { h: defaultPreset.h, s: defaultPreset.s, l: defaultPreset.l, b: defaultPreset.b }
-    } else {
-      if (!next[from]) return null
-      var moved = next[from]
-      next[from] = next[to]
-      next[to] = moved
-    }
-    var put = next[to]
-    commitPresets(next)
-    return put
-  }
-
-  function applyPreset(i) {
-    var p = presetAt(i)
-    if (!p) return
-    setHsl(p.h, p.s, p.l, true)
-    // The default preset is a colour temperature, whatever is selected by
-    // send time; the mode travels with the colour edit itself.
-    if (i === 0) want = Object.assign({}, want, { colour: Object.assign({}, want.colour, { white: true }) })
-    if (p.b !== undefined) setBrightness(p.b, true)
-    selectedPreset = i
-  }
-
-  Component.onCompleted: loadState()
+  // Whether a key on the keyboard is a preset's, by what this panel shows;
+  // while it is open its copy is live. Other letters go on to navigation.
+  function isPresetKey(key) { return allowedKey(key) && slotForKey(key) >= 0 }
 
   // ---- Keyboard cursor: sliders, then the power buttons, then the slots ----
   property string cursorSection: "slider"   // room | slider | power | preset
@@ -733,33 +407,23 @@ Panel {
   // Shift+arrow (or Shift+h/j/k/l) on a filled slot swaps it with the
   // neighbour in that direction; the cursor rides along with it.
   function shiftPreset(dx, dy) {
-    if (!cursorActive || cursorSection !== "preset") return
+    if (!cursorActive || cursorSection !== "preset" || follow) return
     var from = cursorIndex
     if (from <= 0 || !presets[from]) return
     var to = dx !== 0 ? from + dx : from + dy * presetColumns
     if (to <= 0 || to >= presets.length) return
-    var moved = movePreset(from, to)
-    var at = moved ? indexOfPreset(moved, to) : -1   // rows left empty are dropped
-    cursorIndex = at >= 0 ? at : Model.clamp(to, 0, presets.length - 1)
-  }
-
-  // Where a preset put at slot `at` landed: commits drop empty rows, so it
-  // is at `at` or above it. -1 if gone.
-  function indexOfPreset(p, at) {
-    for (var i = Math.min(at, presets.length - 1); i >= 1; i--) {
-      var q = presets[i]
-      if (q && q.h === p.h && q.s === p.s && q.l === p.l && q.b === p.b && (q.key || "") === (p.key || "")) return i
-    }
-    return -1
+    var id = ++nextId
+    var moved = movePreset(from, to, id)
+    if (moved) { follow = moved; followAt = to; followId = id }
   }
 
   function activateCursor() {
     if (!cursorActive) return
     // roomPicker lives inside the panel's loaded content, out of this scope.
     if (cursorSection === "room") { if (panel.loadedContent && panel.loadedContent.toggleRoom) panel.loadedContent.toggleRoom() }
-    else if (cursorSection === "power") edit(function() { setPower(cursorIndex === 0) })
+    else if (cursorSection === "power") setPower(cursorIndex === 0)
     else if (cursorSection === "preset") {
-      if (presetAt(cursorIndex)) { if (selectedPreset !== cursorIndex || !lightsOn) edit(function() { applyPreset(cursorIndex) }) }
+      if (presetAt(cursorIndex)) applyPreset(cursorIndex)
       else storePreset(cursorIndex)
     }
   }
@@ -768,235 +432,26 @@ Panel {
     if (cursorActive && cursorSection === "preset") clearPreset(cursorIndex)
   }
 
-  // ---- Sending to the bridge: one request in flight, the latest wins. ----
-  property bool sendQueued: false
-  property var sent: ({})           // what the in-flight send carries
-  property int sentGen: 0           // editGen when it was sent
-  property string sentRoom: ""
-  property var lastArgs: []         // the last command sent, for the state() IPC
-  property int writeGen: 0          // bumped when a send completes; a read begun before that is stale
-  property double confirmedAt: 0    // when the bridge last confirmed a send
-  property int sendRetries: 0       // failed attempts at the current want
-  property string sendErr: ""       // what openhue wrote to stderr during the send
-  readonly property int sendSpacing: 250     // ms between consecutive sends: the bridge rate-limits writes
-  readonly property int sendRetryDelay: 500  // ms before the one retry of a failed send
-  // How long after a confirmed send a read may still report the state from
-  // before it; such reads are discarded.
-  readonly property int settleAfterSend: 1500
-
-  Timer {
-    id: sendDebounce
-    interval: 120
-    repeat: false
-    onTriggered: root.send()
-  }
-
-  // send carries want to the bridge. want stays until the bridge confirms
-  // it, so what is shown never falls back to the old state in between.
-  // Off goes alone: colour and brightness with it would turn the lights
-  // back on, so they stay in want for the next On.
-  function send() {
-    if (!unsent()) return
-    if (setProc.running) { sendQueued = true; return }
-    sentGen = editGen
-    sendTo(room, want)
-  }
-
-  // Starts a send of w to a room. The caller records what it means for
-  // want: for the room shown that is sentGen, for a room left nothing.
-  function sendTo(toRoom, w) {
-    var carried = w
-    var args = [openhue, "set", "room", toRoom]
-    if (w.on === false) {
-      args.push("--off")
-      carried = { on: false }
-    } else {
-      args.push("--on")
-      if (w.colour) {
-        // The default preset is a real colour temperature, not an RGB guess at one.
-        if (w.colour.white) args.push("--temperature", String(defaultPreset.ct))
-        else args.push("--rgb", Model.toHex(Model.hslToRgb(w.colour.h, w.colour.s, w.colour.l)))
-      }
-      if (w.brightness !== undefined) args.push("--brightness", String(w.brightness))
-    }
-    sent = carried; sentRoom = toRoom
-    lastArgs = args.slice(1)
-    sendErr = ""
-    setProc.exited = false
-    setProc.command = args
-    setProc.running = true
-  }
-
-  // The bridge's answer to a send. On success it now has what was sent, so
-  // observed takes it, and want is clear unless an edit came in meanwhile,
-  // in which case the queued send carries it all.
-  // openhue reports a rejected write on stderr with exit 0, so stderr counts.
-  function confirmSend(code) {
-    var ok = code === 0 && sendErr === ""
-    unreachable = !ok
-    if (!ok) {
-      // The bridge did not take it; nothing on it changed. With nothing
-      // edited since, try once more after a pause, then drop what was sent
-      // so the display shows what the bridge has. An edit made since is
-      // carried by the queued send; another room's edits are not touched.
-      if (sentRoom === room && editGen === sentGen) {
-        if (sendRetries < 1) { sendRetries++; editGen++; scheduleSendAfter(sendRetryDelay); return }
-        sendRetries = 0
-        want = without(want, sent)
-        show()
-        selectedPreset = findPreset(hue, sat, light)   // the preset it tried is not on
-      }
-      return
-    }
-    writeGen++
-    confirmedAt = Date.now()
-    sendRetries = 0
-    if (sentRoom !== room) return
-    observed = lay(sent, observed)
-    if (editGen === sentGen) want = without(want, sent)
-    show()
-  }
-
-  Process {
-    id: setProc
-    property bool exited: false   // a start that fails changes running without exiting
-    stdout: StdioCollector { waitForEnd: true }
-    stderr: SplitParser { onRead: function(line) { if (String(line).trim()) root.sendErr = String(line).trim() } }
-    function finished(code) {
-      exited = true
-      root.confirmSend(code)
-      if (root.parting.length) {
-        // A room left while a send was out still has edits to send.
-        var e = root.parting[0]
-        root.parting = root.parting.slice(1)
-        Qt.callLater(function() { root.sendTo(e.room, e.want) })
-        return
-      }
-      // Paced, and deferred so it runs after both exit signals.
-      if (root.sendQueued) { root.sendQueued = false; root.scheduleSendAfter(root.sendSpacing) }
-    }
-    onExited: function(code) { finished(code) }
-    onRunningChanged: if (!running && !exited) finished(-1)
-  }
-
-  // ---- Reading the room: fully when the panel opens, lightly while it stays open ----
-  property bool fullRead: true
-
-  Process {
-    id: stateProc
-    property string readRoom: ""   // the room this read was started for
-    property bool full: false      // whether its colour is wanted
-    property int gen: 0            // root.writeGen when it began
-    property double startedAt: 0
-    property bool ok: false        // this run produced a reading
-    command: [root.home + "/.local/bin/hue-room-state", readRoom]
-    // A full read asked for while this one was out, or a reply for a room
-    // the picker has since left, is followed by a read of the current room;
-    // after a failure (or a start that failed) only after the settle time,
-    // so a bridge that is down is not hammered.
-    onRunningChanged: if (!running && root.fullRead && root.opened && !rereadTimer.running) {
-      if (ok) root.refresh(true); else rereadTimer.restart()
-    }
-    stdout: StdioCollector {
-      waitForEnd: true
-      // A reading writes only observed, so it can never take an edit away,
-      // and only when it describes the room as it is now: no send confirmed
-      // since it began, and begun after the bridge had time to reflect the
-      // last one. What is shown follows through show().
-      onStreamFinished: {
-        if (stateProc.readRoom !== root.room) { root.fullRead = true; stateProc.ok = true; return }
-        root.reading = false
-        var state = null
-        try { state = JSON.parse(String(text || "null")) } catch (e) { state = null }
-        // Empty or malformed output (openhue unconfigured, jq missing) is
-        // not a reading that says the lights are off.
-        if (!state || state.error || typeof state.on !== "boolean") { root.unreachable = true; return }
-        stateProc.ok = true
-        root.unreachable = false
-        var current = stateProc.gen === root.writeGen
-          && (root.confirmedAt === 0 || stateProc.startedAt > root.confirmedAt + root.settleAfterSend)
-        if (!current) { if (root.fullRead) rereadTimer.restart(); return }
-        var o = root.observed
-        o = { hue: o.hue, sat: o.sat, light: o.light, white: !!o.white, brightness: o.brightness, on: !!state.on }
-        var level = Math.round(Number(state.brightness) || 0)
-        if (level > 0) o.brightness = Model.clamp(level, 1, 100)
-        if (stateProc.full) {
-          var mirek = Number(state.mirek)
-          if (mirek > 0 && Math.abs(mirek - root.defaultPreset.ct) <= 5) {
-            // The lights are at the default preset's temperature: show its
-            // colour exactly, whatever xy the bridge renders it as.
-            o.hue = root.defaultPreset.h; o.sat = root.defaultPreset.s; o.light = root.defaultPreset.l; o.white = true
-          } else if (state.x !== null && state.x !== undefined && state.y) {
-            var c = Model.xyBriToRgb(Number(state.x), Number(state.y), 1)
-            var hsl = Model.rgbToHsl(c.r, c.g, c.b)
-            // The bridge's gamut moves a colour a little on the way back; a
-            // reading that is just observed's own round trip is not a change,
-            // and keeping observed exact stops the sliders drifting.
-            if (o.white || !Model.sameColour(hsl.h, hsl.s, hsl.l, Model.roundTrip(o.hue, o.sat, o.light))) {
-              o.hue = hsl.h; o.sat = hsl.s; o.light = hsl.l; o.white = false
-            }
-          }
-          root.fullRead = false   // the colour is current, or the room has none
-        }
-        root.observed = o
-        var before = [root.hue, root.sat, root.light, root.brightnessLevel, root.lightsOn].join()
-        root.show()
-        // Presets match on brightness too, so a change made elsewhere can
-        // select or deselect one.
-        if ([root.hue, root.sat, root.light, root.brightnessLevel, root.lightsOn].join() !== before || (stateProc.full && root.selectedPreset < 0))
-          root.selectedPreset = root.findPreset(root.hue, root.sat, root.light)
-      }
-    }
-  }
-
-  // A dropped full read is tried again once sends have settled.
-  Timer {
-    id: rereadTimer
-    interval: root.settleAfterSend
-    repeat: false
-    onTriggered: if (root.fullRead && root.opened) root.refresh(true)
-  }
-
-  function refresh(full) {
-    fullRead = fullRead || !!full
-    if (stateProc.running) return   // the next read, below, picks fullRead up
-    stateProc.readRoom = room
-    stateProc.full = fullRead
-    stateProc.gen = writeGen
-    stateProc.startedAt = Date.now()
-    stateProc.ok = false
-    stateProc.running = true
-  }
-
   onOpenedChanged: {
     cursorActive = false
     cursorSection = "slider"
     cursorIndex = 0
     awaitingKey = false
     awaitingSlot = -1
+    endEdit()   // a drag cut short by closing still ends its step
+    follow = null
     if (opened) {
-      reading = true
-      refresh(true)
-      if (!roomsProc.running) roomsProc.running = true
       if (!configured) {
         // A failure from last time is not news; start the view clean.
-        if (!setupProc.running && setupPhase === "failed") { setupPhase = "idle"; setupNote = "" }
+        if (setupPhase === "failed") cancelSetup()
         // The content is built lazily on the first open; focus after it exists.
         Qt.callLater(function() { if (root.opened && !root.configured && panel.loadedContent && panel.loadedContent.focusAddress) panel.loadedContent.focusAddress() })
       }
-    } else if (setupForced && !setupProc.running) {
+    } else if (setupForced && !pairingBusy) {
       // Closing abandons a re-pair that was asked for; the key still works.
       setupForced = false
       configured = true
     }
-  }
-
-  Timer {
-    interval: 5000
-    running: root.opened
-    repeat: true
-    property int polls: 0
-    onTriggered: { polls++; root.refresh(polls % 6 === 0) }   // colour too every half minute
   }
 
   ShellIpc {
@@ -1012,8 +467,8 @@ Panel {
         brightness: root.brightnessLevel, selectedPreset: root.selectedPreset, presetSlots: root.presets.length,
         cursor: root.cursorActive ? root.cursorSection + ":" + root.cursorIndex : "off",
         keys: root.presets.map(function(p, i) { return root.keyFor(i) }),
-        undo: root.undoStack.length, redo: root.redoStack.length,
-        configured: root.configured, setup: root.setupPhase, lastSend: root.lastArgs, want: root.want, white: root.white, rev: 7,
+        undo: root.canUndo, redo: root.canRedo, linked: root.linked, status: root.status,
+        configured: root.configured, setup: root.setupPhase, lastSend: root.lastCmd, white: root.white, rev: 9,
         roomList: !!(panel.loadedContent && panel.loadedContent.roomListOpen && panel.loadedContent.roomListOpen()) })
     }
     // Keyboard navigation, for scripted tests: `cursor 0 -1` is Up, `activate` is Enter.
@@ -1021,48 +476,48 @@ Panel {
     function activate(): string { root.activateCursor(); return root.cursorSection + ":" + root.cursorIndex }
     // `setup` shows the bridge setup (for a re-pair or a look at it); `pair`
     // starts pairing, with an address or by discovery.
-    function setup(): string { root.setupForced = true; root.configured = false; return "setup" }
-    function pair(address: string): string { root.setupForced = true; root.configured = false; root.startSetup(address); return root.setupPhase }
-    function cancelPair(): string { root.cancelSetup(); return root.setupPhase }
-    function setRoom(name: string): string { root.setRoom(name); return root.room }
+    function setup(): string { root.setupForced = true; root.pairSeen = false; root.configured = false; return "setup" }
+    function pair(address: string): string { root.setupForced = true; root.pairSeen = false; root.configured = false; root.startSetup(address); return root.sent() }
+    function cancelPair(): string { root.cancelSetup(); return root.sent() }
+    function setRoom(name: string): string { root.setRoom(name); return root.sent() }
     function rooms(): string { return JSON.stringify(root.rooms) }
     function setHsl(h: string, s: string, l: string): string {
       var hv = Number(h), sv = Number(s), lv = Number(l)
       if (isNaN(hv) || isNaN(sv) || isNaN(lv)) return "error: setHsl <0-360> <0-100> <0-100>"
-      root.edit(function() { root.setHsl(hv, sv / 100, lv / 100) })
-      return root.hex
+      root.setHsl(hv, sv / 100, lv / 100)
+      return root.sent()
     }
     function setHex(hex: string): string {
       var m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || "").trim())
       if (!m) return "error: setHex #rrggbb"
       var n = parseInt(m[1], 16)
       var c = Model.rgbToHsl(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255)
-      root.edit(function() { root.setHsl(c.h, c.s, c.l) })
-      return root.hex
+      root.setHsl(c.h, c.s, c.l)
+      return root.sent()
     }
     function brightness(level: string): string {
       var v = Number(level)
       if (isNaN(v)) return "error: brightness <1-100>"
-      root.edit(function() { root.setBrightness(v) })
-      return String(root.brightnessLevel)
+      root.setBrightness(v)
+      return root.sent()
     }
     function power(onOff: string): string {
       var s = String(onOff || "").toLowerCase()
       if (s !== "on" && s !== "off" && s !== "toggle") return "error: power on|off|toggle"
-      root.edit(function() { root.setPower(s === "toggle" ? !root.lightsOn : s === "on") })
-      return root.lightsOn ? "on" : "off"
+      if (s === "toggle") root.togglePower(); else root.setPower(s === "on")
+      return root.sent()
     }
     // Presets, by slot index (0 is the fixed default).
-    function savePreset(slot: string): string { root.storePreset(parseInt(slot, 10)); return JSON.stringify(root.presets) }
-    function clearPreset(slot: string): string { root.clearPreset(parseInt(slot, 10)); return JSON.stringify(root.presets) }
-    function movePreset(from: string, to: string): string { root.movePreset(parseInt(from, 10), parseInt(to, 10)); return JSON.stringify(root.presets) }
-    function applyPreset(slot: string): string { root.edit(function() { root.applyPreset(parseInt(slot, 10)) }); return root.hex }
+    function savePreset(slot: string): string { root.storePreset(parseInt(slot, 10)); return root.sent() }
+    function clearPreset(slot: string): string { root.clearPreset(parseInt(slot, 10)); return root.sent() }
+    function movePreset(from: string, to: string): string { root.movePreset(parseInt(from, 10), parseInt(to, 10)); return root.sent() }
+    function applyPreset(slot: string): string { root.applyPreset(parseInt(slot, 10)); return root.sent() }
     function presets(): string { return JSON.stringify(root.presets) }
     // Presses a preset key as the keyboard would.
-    function pressKey(k: string): string { return root.toggleByKey(String(k || "")) ? String(root.selectedPreset) : "no preset for that key" }
-    function setKey(slot: string, key: string): string { root.assignKey(parseInt(slot, 10), String(key || "")); return JSON.stringify(root.presets.map(function(p, i) { return root.keyFor(i) })) }
-    function undo(): string { return root.undo() ? JSON.stringify(root.presets) : "nothing to undo" }
-    function redo(): string { return root.redo() ? JSON.stringify(root.presets) : "nothing to redo" }
+    function pressKey(k: string): string { root.pressKey(String(k || "")); return root.sent() }
+    function setKey(slot: string, key: string): string { root.assignKey(parseInt(slot, 10), String(key || "")); return root.sent() }
+    function undo(): string { root.undo(); return root.sent() }
+    function redo(): string { root.redo(); return root.sent() }
   }
 
   // ---- Bar icon: click opens the picker, wheel steps brightness. ----
@@ -1128,7 +583,7 @@ Panel {
           }
           if (chord) return
           if (event.text === ".") { root.beginKeyAssign(); event.accepted = true; return }
-          if (root.allowedKey(event.text) && root.toggleByKey(event.text)) { event.accepted = true; return }
+          if (root.isPresetKey(event.text)) { root.pressKey(event.text); event.accepted = true; return }
         }
       }
       // After a dot, the next key is a key name or nothing: it never navigates.
@@ -1229,7 +684,7 @@ Panel {
             placeholderText: strings.t("setup.address")
             foreground: root.fg
             font.family: root.fontFamily
-            enabled: !setupProc.running
+            enabled: !root.pairingBusy
             Keys.onReturnPressed: root.startSetup(addressField.text)
             Keys.onEnterPressed: root.startSetup(addressField.text)
           }
@@ -1237,12 +692,12 @@ Panel {
             id: pairButton
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            text: setupProc.running ? strings.t("setup.cancel") : strings.t("setup.pair")
+            text: root.pairingBusy ? strings.t("setup.cancel") : strings.t("setup.pair")
             bordered: true
             foreground: root.fg
             background: root.bg
             fontFamily: root.fontFamily
-            onClicked: setupProc.running ? root.cancelSetup() : root.startSetup(addressField.text)
+            onClicked: root.pairingBusy ? root.cancelSetup() : root.startSetup(addressField.text)
           }
         }
         Text {
@@ -1253,9 +708,7 @@ Panel {
           text: {
             switch (root.setupPhase) {
             case "discovering": return strings.t("setup.discovering")
-            case "connecting": return strings.t("setup.connecting").arg(setupProc.ip)
-            case "button": return strings.t("setup.button").arg(root.setupFound || setupProc.ip)
-            case "paired": return strings.t("setup.paired")
+            case "button": return strings.t("setup.button").arg(root.setupFound).arg(Commons.I18n.formatNumber(root.setupWait))
             case "failed": return root.setupNote
             }
             return ""
@@ -1304,7 +757,6 @@ Panel {
             onChanged: function(v) { root.setRoom(v) }
             onPopupOpenChanged: {
               // A list that never arrived (the CLI was down) is fetched again on opening it.
-              if (popupOpen && root.rooms.length === 0 && !roomsProc.running) roomsProc.running = true
               if (!popupOpen && root.opened) catcher.forceActiveFocus()
             }
             // selectCurrent() assigns value directly, which would break a plain binding.
@@ -1313,8 +765,9 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            text: root.unreachable ? strings.t("unreachable") : (root.reading ? strings.t("reading") : root.hex.toUpperCase())
-            color: root.unreachable ? Commons.Color.urgent : Qt.darker(root.fg, 1.4)
+            text: !root.linked ? strings.t(root.linkDown ? "daemon.down" : "connecting")
+                  : root.unreachable ? strings.t("unreachable") : (root.reading ? strings.t("reading") : root.hex.toUpperCase())
+            color: root.unreachable || (!root.linked && root.linkDown) ? Commons.Color.urgent : Qt.darker(root.fg, 1.4)
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             font.bold: true
@@ -1617,7 +1070,7 @@ Panel {
                   foreground: root.fg
                   background: root.bg
                   fontFamily: root.fontFamily
-                  onClicked: root.edit(function() { root.setPower(powerChip.isOn) })
+                  onClicked: root.setPower(powerChip.isOn)
                   onHovered: function(h) { if (h) root.pointAt("power", powerChip.index) }
                 }
               }
@@ -1767,7 +1220,7 @@ Panel {
                 onClicked: {
                   root.pointAt("preset", slot.index)
                   // The preset already showing is a no-op, unless the lights are off.
-                  if (root.selectedPreset !== slot.index || !root.lightsOn) root.edit(function() { root.applyPreset(slot.index) })
+                  root.applyPreset(slot.index)
                 }
               }
 
